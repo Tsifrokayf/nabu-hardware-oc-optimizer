@@ -1,5 +1,8 @@
 #!/system/bin/sh
-# Xiaomi Pad 5 (nabu / SM8150-AC) Extreme Hardware & 120Hz Optimizer v1.0.0
+# Xiaomi Pad 5 (nabu / SM8150-AC) Universal Hardware & 120Hz Optimizer v1.1.0
+# Compatible with MIUI 13/14, HyperOS 1/2/3, LineageOS, PixelOS, crDroid, Evolution X, AOSP (Android 11-16)
+# Compatible with KernelSU, Magisk, and APatch
+
 until [ "$(getprop sys.boot_completed)" = "1" ]; do
   sleep 2
 done
@@ -9,14 +12,49 @@ w() {
   [ -e "$1" ] && echo "$2" > "$1" 2>/dev/null
 }
 
-# 1. Per-cluster CPU tuning (SM8150-AC hardware domains: Little 0-3, Big 4-6, Prime 7)
-w /sys/module/msm_performance/parameters/cpu_max_freq "0:1785600 1:1785600 2:1785600 3:1785600 4:2419200 5:2419200 6:2419200 7:2956800"
-w /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 1785600
-w /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 1036800
-w /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2419200
-w /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 1171200
-w /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 2956800
-w /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 1286400
+find_resetprop() {
+  for bin in "$(command -v resetprop 2>/dev/null)" \
+             /data/adb/ksu/bin/resetprop \
+             /data/adb/ap/bin/resetprop \
+             /sbin/resetprop \
+             /debug_ramdisk/resetprop; do
+    [ -n "$bin" ] && [ -x "$bin" ] && echo "$bin" && return 0
+  done
+  return 1
+}
+
+# Pick closest available frequency >= target (so custom kernels with different freq tables never reject)
+pick_freq() {
+  avail_file="$1"
+  target="$2"
+  if [ -r "$avail_file" ]; then
+    chosen=""
+    for f in $(cat "$avail_file" 2>/dev/null); do
+      if [ "$f" -ge "$target" ] 2>/dev/null; then
+        if [ -z "$chosen" ] || [ "$f" -lt "$chosen" ]; then
+          chosen="$f"
+        fi
+      fi
+    done
+    [ -n "$chosen" ] && echo "$chosen" && return 0
+  fi
+  echo "$target"
+}
+
+# 1. Per-cluster CPU tuning (SM8150-AC domains: Little 0-3, Big 4-6, Prime 7)
+# Respects custom OC kernels (never lowers cpuinfo_max_freq)
+MAX0="$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null || echo 1785600)"
+MAX4="$(cat /sys/devices/system/cpu/cpufreq/policy4/cpuinfo_max_freq 2>/dev/null || echo 2419200)"
+MAX7="$(cat /sys/devices/system/cpu/cpufreq/policy7/cpuinfo_max_freq 2>/dev/null || echo 2956800)"
+
+w /sys/module/msm_performance/parameters/cpu_max_freq "0:${MAX0} 1:${MAX0} 2:${MAX0} 3:${MAX0} 4:${MAX4} 5:${MAX4} 6:${MAX4} 7:${MAX7}"
+w /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq "$MAX0"
+w /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq "$MAX4"
+w /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq "$MAX7"
+
+w /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq "$(pick_freq /sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies 1036800)"
+w /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq "$(pick_freq /sys/devices/system/cpu/cpufreq/policy4/scaling_available_frequencies 1171200)"
+w /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq "$(pick_freq /sys/devices/system/cpu/cpufreq/policy7/scaling_available_frequencies 1286400)"
 
 for p in 0 4 7; do
   w /sys/devices/system/cpu/cpufreq/policy${p}/scaling_governor schedutil
@@ -74,7 +112,7 @@ w /sys/class/devfreq/soc:qcom,cpu4-llcc-ddr-lat/min_freq 3879
 w /sys/class/devfreq/soc:qcom,cpu4-cpu-ddr-latfloor/max_freq 7980
 w /sys/class/devfreq/soc:qcom,cpu4-cpu-ddr-latfloor/min_freq 3879
 
-# 3. GPU KGSL & Thermal Headroom (692 MHz OC + 95C GPU soft-step, 125C emergency intact)
+# 3. GPU KGSL & Dynamic Thermal Headroom (works across any kernel's thermal_zone numbering)
 w /sys/class/kgsl/kgsl-3d0/throttling 0
 w /sys/class/kgsl/kgsl-3d0/bus_split 0
 w /sys/class/kgsl/kgsl-3d0/idle_timer 150
@@ -82,17 +120,36 @@ w /sys/class/kgsl/kgsl-3d0/max_pwrlevel 0
 w /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 0
 w /sys/class/kgsl/kgsl-3d0/gpu_llc_slice_enable 1
 w /sys/class/kgsl/kgsl-3d0/gpuhtw_llc_slice_enable 1
-w /sys/class/thermal/thermal_zone32/trip_point_0_temp 95000
+
+for tz in /sys/class/thermal/thermal_zone*; do
+  [ -r "$tz/type" ] || continue
+  case "$(cat "$tz/type" 2>/dev/null)" in
+    gpuss-max-step|gpu-max-step)
+      w "$tz/trip_point_0_temp" 95000
+      ;;
+  esac
+done
+# MIUI / HyperOS performance thermal profile (safely skipped on AOSP/LineageOS if node absent)
 w /sys/class/thermal/thermal_message/sconfig 10
 
 # 4. UFS 3.1 Storage Hardware Max Speed (disable clock gating & 1ms hibern8, lock max bus BW)
-w /sys/devices/platform/soc/1d84000.ufshc/clkgate_enable 0
-w /sys/devices/platform/soc/1d84000.ufshc/auto_hibern8 0
-w /sys/devices/platform/soc/1d84000.ufshc/max_bus_bw 1
-w /sys/devices/platform/soc/1d84000.ufshc/rpm_lvl 0
+for ufs in /sys/devices/platform/soc/1d84000.ufshc /sys/bus/platform/devices/1d84000.ufshc; do
+  if [ -d "$ufs" ]; then
+    w "$ufs/clkgate_enable" 0
+    w "$ufs/auto_hibern8" 0
+    w "$ufs/max_bus_bw" 1
+    w "$ufs/rpm_lvl" 0
+    break
+  fi
+done
 
 for b in /sys/block/sd*; do
-  w "$b/queue/scheduler" noop
+  [ -d "$b/queue" ] || continue
+  if grep -q "noop" "$b/queue/scheduler" 2>/dev/null; then
+    w "$b/queue/scheduler" noop
+  elif grep -q "none" "$b/queue/scheduler" 2>/dev/null; then
+    w "$b/queue/scheduler" none
+  fi
   w "$b/queue/iostats" 0
   w "$b/queue/add_random" 0
   w "$b/queue/rq_affinity" 2
@@ -100,11 +157,17 @@ for b in /sys/block/sd*; do
   w "$b/queue/read_ahead_kb" 256
 done
 for b in /sys/block/dm-*; do
+  [ -d "$b/queue" ] || continue
   w "$b/queue/iostats" 0
   w "$b/queue/read_ahead_kb" 256
 done
-w /sys/fs/f2fs/dm-46/discard_granularity 1
-w /sys/fs/f2fs/dm-46/cp_interval 600
+
+# Dynamically tune all mounted F2FS userdata partitions (no hardcoded dm-46)
+for f2fs in /sys/fs/f2fs/*; do
+  [ -d "$f2fs" ] || continue
+  w "$f2fs/discard_granularity" 1
+  w "$f2fs/cp_interval" 600
+done
 
 # 5. VM / Memory tuning
 w /proc/sys/vm/swappiness 60
@@ -116,9 +179,12 @@ w /proc/sys/vm/stat_interval 10
 w /proc/sys/vm/min_free_kbytes 65536
 w /proc/sys/vm/extra_free_kbytes 65536
 
-# 6. Display 120Hz lock + disable background perfdebug monitor
+# 6. Universal 120Hz Display Lock (AOSP + LineageOS + MIUI + HyperOS)
 settings put system min_refresh_rate 120.0 2>/dev/null
 settings put system peak_refresh_rate 120.0 2>/dev/null
 settings put secure user_refresh_rate 120 2>/dev/null
-settings put secure miui_refresh_rate 120 2>/dev/null
-/data/adb/ksu/bin/resetprop persist.sys.perfdebug.monitor.enable 0 2>/dev/null
+if [ -n "$(getprop ro.miui.ui.version.name 2>/dev/null)" ]; then
+  settings put secure miui_refresh_rate 120 2>/dev/null
+  RP="$(find_resetprop 2>/dev/null || true)"
+  [ -n "$RP" ] && "$RP" persist.sys.perfdebug.monitor.enable 0 2>/dev/null
+fi

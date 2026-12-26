@@ -1,4 +1,4 @@
-# Display: true 120Hz lock across UI, idle & games + 3D LUT HDR/WCG tonemap
+# Display: true 120Hz lock across AOSP, LineageOS, MIUI & HyperOS + 3D LUT HDR/WCG tonemap
 ro.surface_flinger.game_default_frame_rate_override=120
 ro.surface_flinger.enable_frame_rate_override=true
 ro.vendor.display.primary_idle_refresh_rate=120,120:528

@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """
-Patch Xiaomi Pad 5 (nabu / SM8150-AC v2) vendor_boot.img (v3) to enable:
-  - Adreno 640 GPU Overclock to 692 MHz (NOM_L1 = 321 / 0x141, bus index 11)
+Universal Adreno 640 692 MHz OC + Undervolt DTB Patcher for Xiaomi Pad 5 (nabu / SM8150-AC)
+
+Works across ALL ROMs and image layouts on nabu:
+  - vendor_boot.img (v3 / v4, VNDRBOOT) — HyperOS 1/2/3, GKI-style ports, newer AOSP/LineageOS
+  - boot.img (v2, ANDROID!)             — MIUI 13/14, LineageOS, PixelOS, crDroid, ArrowOS
+  - Raw dtb / dtb.img / single .dtb     — standalone dtb partition & AnyKernel3 custom kernels
+
+Applies to SM8150-AC v2 speed-bin 1:
+  - 692 MHz GPU Overclock (NOM_L1 = 321 / 0x141, max bus index 11)
   - -1 RPMh voltage corner undervolt across 675..345 MHz
   - 150 MHz deep idle frequency (MIN_SVS = 49 / 0x31)
 
-Works across any dtc version (1.4 .. 1.8+) and any nabu vendor_boot v3 ROM image.
-
 Requirements:
-  - dtc (Device Tree Compiler, e.g. `brew install dtc` or `apt install device-tree-compiler`)
+  - dtc (Device Tree Compiler: `brew install dtc` or `apt install device-tree-compiler`)
 
 Usage:
-  python3 patch_vendor_boot_oc692.py <stock_vendor_boot.img> <out_vendor_boot_oc692.img>
+  python3 patch_gpu_oc692.py <input_image_or_dtb> <output_image_or_dtb>
 """
 
 import os
@@ -163,7 +168,6 @@ def split_dtbs(blob: bytes):
 
 
 def replace_node_block(text: str, node_header_pattern: str, replacement_fn):
-    """Find a balanced {...}; DTS node block starting at node_header_pattern and replace it."""
     m = re.search(node_header_pattern, text)
     if not m:
         return None
@@ -179,20 +183,19 @@ def replace_node_block(text: str, node_header_pattern: str, replacement_fn):
             depth -= 1
             if depth == 0:
                 end = text.index(";", i) + 1
-                old_block = text[start:end]
-                new_block = replacement_fn(old_block)
-                return text[:start] + new_block + text[end:]
+                return text[:start] + replacement_fn(text[start:end]) + text[end:]
         i += 1
     return None
 
 
 def patch_dts_text(dts_text: str):
+    if "opp-692000000 {" in dts_text:
+        return "ALREADY_PATCHED"
     if "opp-675000000 {" not in dts_text:
         return None
     if not re.search(r"qcom,gpu-pwrlevels-1\s*\{", dts_text):
         return None
 
-    # 1. Replace qcom,gpu-pwrlevels-1 node with 692 MHz OC + 150 MHz idle table
     step1 = replace_node_block(
         dts_text,
         r"[ \t]*qcom,gpu-pwrlevels-1\s*\{",
@@ -201,41 +204,19 @@ def patch_dts_text(dts_text: str):
     if not step1:
         return None
 
-    # 2. Replace opp-675000000 .. opp-257000000 inside the GPU OPP table (preserving phandle)
     opp_pat = re.compile(
         r"[ \t]*opp-675000000\s*\{.*?opp-257000000\s*\{[^}]*\};",
         re.DOTALL,
     )
     step2, count = opp_pat.subn(NEW_OPP_ENTRIES, step1, count=1)
-    if count != 1:
-        return None
-    return step2
+    return step2 if count == 1 else None
 
 
-def main():
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} <stock_vendor_boot.img> <out_vendor_boot_oc692.img>")
-        sys.exit(1)
-
-    in_img, out_img = sys.argv[1], sys.argv[2]
-    dtc = shutil.which("dtc")
-    if not dtc:
-        sys.exit("Error: 'dtc' not found in PATH (install via brew install dtc / apt install device-tree-compiler)")
-
-    raw = bytearray(open(in_img, "rb").read())
-    if raw[:8] != b"VNDRBOOT":
-        sys.exit("Error: input image does not have VNDRBOOT magic")
-
-    ver, page_size, _, _, ramdisk_size = struct.unpack_from("<IIIII", raw, 8)
-    if ver != 3:
-        sys.exit(f"Error: expected vendor_boot header v3, got v{ver}")
-
-    dtb_size = struct.unpack_from("<I", raw, 2100)[0]
-    dtb_off = align(2112, page_size) + align(ramdisk_size, page_size)
-    dtb_blob = bytes(raw[dtb_off : dtb_off + dtb_size])
-
+def patch_dtb_blob(dtb_blob: bytes, dtc: str):
     dtbs = split_dtbs(dtb_blob)
-    print(f"Found {len(dtbs)} DTB(s) in vendor_boot (dtb_off=0x{dtb_off:x}, dtb_size={dtb_size})")
+    if not dtbs:
+        sys.exit("Error: no FDT (0xd00dfeed) blobs found in DTB payload")
+    print(f"Found {len(dtbs)} DTB(s) in payload")
 
     patched_count = 0
     new_dtbs = []
@@ -250,7 +231,10 @@ def main():
             dts_text = open(dts_path, "r", encoding="utf-8", errors="ignore").read()
 
             patched_dts = patch_dts_text(dts_text)
-            if patched_dts is not None:
+            if patched_dts == "ALREADY_PATCHED":
+                print(f"  [SKIP] DTB[{idx}] already contains 692 MHz OC table")
+                new_dtbs.append(dtb)
+            elif patched_dts is not None:
                 open(dts_path, "w", encoding="utf-8").write(patched_dts)
                 subprocess.run([dtc, "-I", "dts", "-O", "dtb", "-o", out_dtb, dts_path], check=True, stderr=subprocess.DEVNULL)
                 new_dtbs.append(open(out_dtb, "rb").read())
@@ -260,22 +244,97 @@ def main():
                 new_dtbs.append(dtb)
 
     if patched_count == 0:
-        sys.exit("Error: no matching SM8150 v2 speed-bin 1 GPU table found!")
+        sys.exit("Error: no matching SM8150-AC speed-bin 1 (675 MHz) GPU table found!")
+    return b"".join(new_dtbs), patched_count
 
-    combined = b"".join(new_dtbs)
-    max_dtb_space = len(raw) - dtb_off
-    if len(combined) > max_dtb_space:
-        sys.exit(f"Error: patched DTB ({len(combined)} bytes) exceeds image space ({max_dtb_space} bytes)")
 
-    struct.pack_into("<I", raw, 2100, len(combined))
-    old_span = align(dtb_size, page_size)
-    new_span = align(len(combined), page_size)
-    clear_span = max(old_span, new_span)
-    raw[dtb_off : dtb_off + clear_span] = b"\x00" * clear_span
-    raw[dtb_off : dtb_off + len(combined)] = combined
+def main():
+    if len(sys.argv) != 3:
+        print(f"Usage: {sys.argv[0]} <stock_boot_or_vendor_boot_or_dtb> <out_patched_file>")
+        sys.exit(1)
 
-    open(out_img, "wb").write(raw)
-    print(f"Saved patched vendor_boot image: {out_img} (patched {patched_count} DTB(s), new dtb_size={len(combined)}, delta={len(combined)-dtb_size:+d} bytes)")
+    in_path, out_path = sys.argv[1], sys.argv[2]
+    dtc = shutil.which("dtc")
+    if not dtc:
+        sys.exit("Error: 'dtc' not found in PATH (install via `brew install dtc` or `apt install device-tree-compiler`)")
+
+    raw = bytearray(open(in_path, "rb").read())
+    magic = bytes(raw[:8])
+
+    # Case 1: vendor_boot.img (v3 or v4)
+    if magic == b"VNDRBOOT":
+        ver, page_size, _, _, ramdisk_size = struct.unpack_from("<IIIII", raw, 8)
+        if ver not in (3, 4):
+            sys.exit(f"Error: unsupported vendor_boot header v{ver}")
+        hdr_size = 2112 if ver == 3 else 2128
+        dtb_size_off = 2100
+        dtb_size = struct.unpack_from("<I", raw, dtb_size_off)[0]
+        dtb_off = align(hdr_size, page_size) + align(ramdisk_size, page_size)
+        print(f"Detected vendor_boot v{ver} (page={page_size}, dtb_off=0x{dtb_off:x}, dtb_size={dtb_size})")
+
+        combined, count = patch_dtb_blob(bytes(raw[dtb_off : dtb_off + dtb_size]), dtc)
+        old_span = align(dtb_size, page_size)
+        new_span = align(len(combined), page_size)
+
+        if ver == 4 and new_span != old_span:
+            sys.exit(f"Error: vendor_boot v4 DTB page span changed ({old_span} -> {new_span}); repack with mkbootimg")
+        if dtb_off + new_span > len(raw):
+            sys.exit("Error: patched DTB exceeds vendor_boot image size")
+
+        struct.pack_into("<I", raw, dtb_size_off, len(combined))
+        clear_span = max(old_span, new_span)
+        raw[dtb_off : dtb_off + clear_span] = b"\x00" * clear_span
+        raw[dtb_off : dtb_off + len(combined)] = combined
+        open(out_path, "wb").write(raw)
+        print(f"Saved patched vendor_boot: {out_path} (patched {count} DTB(s), delta={len(combined)-dtb_size:+d} bytes)")
+        return
+
+    # Case 2: boot.img v2 (MIUI 13/14, LineageOS, PixelOS, crDroid, AOSP with embedded DTB)
+    if magic == b"ANDROID!":
+        kernel_sz = struct.unpack_from("<I", raw, 8)[0]
+        ramdisk_sz = struct.unpack_from("<I", raw, 16)[0]
+        second_sz = struct.unpack_from("<I", raw, 24)[0]
+        page_size = struct.unpack_from("<I", raw, 36)[0]
+        hdr_ver = struct.unpack_from("<I", raw, 40)[0]
+        if hdr_ver != 2:
+            sys.exit(
+                f"Error: boot.img header is v{hdr_ver} (DTB is NOT inside boot.img v3/v4 — patch vendor_boot.img instead!)"
+            )
+        dtbo_sz = struct.unpack_from("<I", raw, 1632)[0]
+        hdr_sz = struct.unpack_from("<I", raw, 1644)[0] or 1660
+        dtb_size_off = 1648
+        dtb_size = struct.unpack_from("<I", raw, dtb_size_off)[0]
+        dtb_off = (
+            align(hdr_sz, page_size)
+            + align(kernel_sz, page_size)
+            + align(ramdisk_sz, page_size)
+            + align(second_sz, page_size)
+            + align(dtbo_sz, page_size)
+        )
+        print(f"Detected boot.img v2 (page={page_size}, dtb_off=0x{dtb_off:x}, dtb_size={dtb_size})")
+
+        combined, count = patch_dtb_blob(bytes(raw[dtb_off : dtb_off + dtb_size]), dtc)
+        old_span = align(dtb_size, page_size)
+        new_span = align(len(combined), page_size)
+        if dtb_off + new_span > len(raw):
+            raw.extend(b"\x00" * (dtb_off + new_span - len(raw)))
+        struct.pack_into("<I", raw, dtb_size_off, len(combined))
+        clear_span = max(old_span, new_span)
+        raw[dtb_off : dtb_off + clear_span] = b"\x00" * clear_span
+        raw[dtb_off : dtb_off + len(combined)] = combined
+        open(out_path, "wb").write(raw)
+        print(f"Saved patched boot.img v2: {out_path} (patched {count} DTB(s), delta={len(combined)-dtb_size:+d} bytes)")
+        return
+
+    # Case 3: Raw DTB / concatenated dtb.img (AnyKernel3 / dtb partition)
+    if bytes(raw[:4]) == FDT_MAGIC:
+        print(f"Detected raw DTB blob ({len(raw)} bytes)")
+        combined, count = patch_dtb_blob(bytes(raw), dtc)
+        open(out_path, "wb").write(combined)
+        print(f"Saved patched DTB: {out_path} (patched {count} DTB(s), delta={len(combined)-len(raw):+d} bytes)")
+        return
+
+    sys.exit(f"Error: unrecognized file format (magic={magic!r}). Expected vendor_boot.img, boot.img v2, or raw .dtb")
 
 
 if __name__ == "__main__":
