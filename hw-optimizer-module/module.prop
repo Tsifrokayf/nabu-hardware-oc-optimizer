@@ -1,0 +1,6 @@
+id=nabu_hw_optimizer
+name=Xiaomi Pad 5 (nabu) Extreme Hardware & 120Hz Optimizer
+version=v1.0.0
+versionCode=100
+author=Tsifrokayf
+description=Per-cluster CPU/WALT tuning, LPDDR4X/LLCC/L3/GPU bus floors & max bandwidth (7980/15258/1612.8MHz), UFS 3.1 zero-hibern8 max-bw (~950 MB/s), 95C GPU thermal headroom, VM tuning, and locked 120Hz display with 3D LUT tonemap.
